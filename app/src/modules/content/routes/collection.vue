@@ -5,9 +5,9 @@ import { ErrorCode } from '@directus/errors';
 import { isSystemCollection } from '@directus/system-data';
 import { Filter, Preset } from '@directus/types';
 import { mergeFilters } from '@directus/utils';
-import { isNil } from 'lodash-es';
+import { isEqual, isNil, omit } from 'lodash-es';
 import { computed, ref, toRefs, watch } from 'vue';
-import { onBeforeRouteUpdate, useRouter } from 'vue-router';
+import { type LocationQuery, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router';
 import BookmarkAdd from '../components/bookmark-add.vue';
 import BookmarkDelete from '../components/bookmark-delete.vue';
 import ContentNavigation from '../components/navigation.vue';
@@ -63,6 +63,7 @@ const props = defineProps<{
 }>();
 
 const router = useRouter();
+const route = useRoute();
 const collectionsStore = useCollectionsStore();
 
 const layoutRef = ref();
@@ -137,6 +138,8 @@ const {
 	deleteSaving,
 	deleteSave,
 } = useBookmarks();
+
+useRouteQuerySync();
 
 watch(
 	collection,
@@ -221,6 +224,75 @@ const downloadHandler = computed(() => layoutRef.value?.state?.download);
 async function batchRefresh() {
 	selection.value = [];
 	await refresh();
+}
+
+/**
+ * Keeps the `filter` and `search` of the current view in the URL query, so the URL can be shared
+ * to open the same filtered view. Incoming `filter` / `search` query params are applied on load and
+ * on navigation (including back/forward). An unmodified bookmark only keeps `?bookmark=` in the URL.
+ */
+function useRouteQuerySync() {
+	let pendingQueryPath: string | null = null;
+
+	applyRouteQuery();
+
+	// `post` so the preset of a newly selected collection / bookmark is initialized before we apply the query
+	watch(() => route.fullPath, applyRouteQuery, { flush: 'post' });
+	watch([filter, search, bookmarkSaved], syncRouteQuery, { deep: true });
+
+	function applyRouteQuery() {
+		if (route.name !== 'content-collection') return;
+
+		// Skip the navigation caused by our own replace in `syncRouteQuery`
+		if (route.fullPath === pendingQueryPath) return;
+
+		const { filter: filterQuery, search: searchQuery } = route.query;
+
+		// A bookmark link without filter / search (e.g. navigating back) means the bookmark as saved
+		if (props.bookmark && filterQuery === undefined && searchQuery === undefined && !bookmarkSaved.value) {
+			clearLocalSave();
+		}
+
+		if (typeof filterQuery === 'string') {
+			try {
+				const parsedFilter = JSON.parse(filterQuery);
+				if (!isEqual(parsedFilter, filter.value)) filter.value = parsedFilter;
+			} catch {
+				// Ignore malformed filter query
+			}
+		}
+
+		if (typeof searchQuery === 'string' && searchQuery !== search.value) {
+			search.value = searchQuery;
+		}
+
+		// Make sure the URL reflects the current state, e.g. the stored preset when the link had no query
+		syncRouteQuery();
+	}
+
+	function syncRouteQuery() {
+		if (route.name !== 'content-collection') return;
+
+		const query: LocationQuery = omit(route.query, ['filter', 'search']);
+		const unmodifiedBookmark = !!props.bookmark && bookmarkSaved.value;
+
+		if (!unmodifiedBookmark) {
+			if (filter.value) query.filter = JSON.stringify(filter.value);
+			if (search.value) query.search = search.value;
+		}
+
+		const target = router.resolve({ query });
+
+		// Compare with a replace that is still in flight too: after a collection switch the new preset is synced
+		// before the incoming query is applied, and that first replace must not win over the second one.
+		if (target.fullPath === (pendingQueryPath ?? route.fullPath)) return;
+
+		pendingQueryPath = target.fullPath;
+
+		router.replace(target).finally(() => {
+			if (pendingQueryPath === target.fullPath) pendingQueryPath = null;
+		});
+	}
 }
 
 function useCollectionHeader() {
